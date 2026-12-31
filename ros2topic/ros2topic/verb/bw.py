@@ -30,6 +30,7 @@
 # https://github.com/ros/ros_comm/blob/6e5016f4b2266d8a60c9a1e163c4928b8fc7115e/tools/rostopic/src/rostopic/__init__.py
 
 from collections import defaultdict
+from dataclasses import dataclass
 
 import functools
 import sys
@@ -69,6 +70,13 @@ def str_megabytes(num_bytes):
     return f'{num_bytes/1000/1000:.2f} MB'
 
 
+@dataclass(frozen=True)
+class MessageSize:
+    """Size of a received message in bytes."""
+    total: int
+    backend: int
+
+
 class BwVerb(VerbExtension):
     """Display bandwidth used by topic."""
 
@@ -95,6 +103,11 @@ class BwVerb(VerbExtension):
             '--window', '-w', dest='window_size', type=positive_int, default=DEFAULT_WINDOW_SIZE,
             help='maximum window size, in # of messages, for calculating rate '
                  f'(default: {DEFAULT_WINDOW_SIZE})', metavar='WINDOW')
+        parser.add_argument(
+            '--acceptable-buffer-backends', metavar='BACKENDS',
+            help='comma-separated buffer backend names to accept, or "any" for all installed '
+                 'backends; names are normalized to lowercase and CPU is always acceptable '
+                 '(default: CPU-only).')
         add_direct_node_arguments(parser)
 
     def main(self, *, args):
@@ -138,12 +151,14 @@ def main(args):
                 return
             print(f'Subscribing to all {len(topics)} available topics...')
         return _rostopic_bw(node.node, topics, qos_args=args, window_size=args.window_size,
-                            all_topics=args.all_topics)
+                            all_topics=args.all_topics,
+                            acceptable_buffer_backends=args.acceptable_buffer_backends)
 
 
 class ROSTopicBandwidth(object):
 
-    def __init__(self, node, window_size):
+    def __init__(self, node, window_size, show_backend=False):
+        self.show_backend = show_backend
         self.lock = threading.Lock()
         self._last_printed_tn = defaultdict(int)
         self._sizes = defaultdict(list)
@@ -177,7 +192,8 @@ class ROSTopicBandwidth(object):
                 self.get_times(topic=topic).append(t)
                 # TODO(yechun1): Subscribing to the msgs and calculate the length may be
                 # inefficient. Optimize here if a better solution is found.
-                self.get_sizes(topic=topic).append(len(data))  # AnyMsg instance
+                size = MessageSize(total=len(data), backend=0)  # TODO: has to be filled!
+                self.get_sizes(topic=topic).append(size)
                 assert len(self.get_times(topic=topic)) == len(self.get_sizes(topic=topic))
 
                 if len(self.get_times(topic=topic)) > self.window_size:
@@ -192,11 +208,11 @@ class ROSTopicBandwidth(object):
             times = self.get_times(topic=topic)
             sizes = self.get_sizes(topic=topic)
             if len(times) < 2:
-                return None, None, None, None, None
+                return (None,) * 6
             if topic is not None:
                 last_time = times[-1]
                 if last_time == self.get_last_printed_tn(topic=topic):
-                    return None, None, None, None, None
+                    return (None,) * 6
             n = len(times)
             tn = self._clock.now()
             t0 = times[0]
@@ -204,25 +220,25 @@ class ROSTopicBandwidth(object):
                 print('WARNING: time is reset!', file=sys.stderr)
                 self.set_times([], topic=topic)
                 self.set_sizes([], topic=topic)
-                return None, None, None, None, None
+                return (None,) * 6
 
-            total = sum(sizes)
-            bytes_per_s = total / ((tn.nanoseconds - t0.nanoseconds) * 1.e-9)
-            mean = total / n
+            duration = (tn.nanoseconds - t0.nanoseconds) * 1.e-9
 
-            # min and max
-            max_s = max(sizes)
-            min_s = min(sizes)
+            def get_stats(values):
+                total = sum(values)
+                return total / duration, total / n, min(values), max(values)
+
+            bytes_per_s, mean, min_s, max_s = get_stats([size.total for size in sizes])
+            backend_stats = get_stats([size.backend for size in sizes])
 
             if topic is not None:
                 self.set_last_printed_tn(times[-1], topic=topic)
 
-        return bytes_per_s, n, mean, min_s, max_s
+        return bytes_per_s, n, mean, min_s, max_s, backend_stats
 
     def print_bw(self, topics=None, clear_screen=False):
         """Print the average publishing bw to screen."""
-        def get_format_bw(stat):
-            bytes_per_s, n, mean, min_s, max_s = stat
+        def get_format_bw(bytes_per_s, mean, min_s, max_s):
             # min/max and even mean are likely to be much smaller,
             # but for now I prefer unit consistency
             if bytes_per_s < 1000:
@@ -236,7 +252,7 @@ class ROSTopicBandwidth(object):
                     str_megabytes, (bytes_per_s, mean, min_s, max_s))
             # Bandwidth is per second
             bw += '/s'
-            return bw, mean_str, min_str, max_str, n
+            return bw, mean_str, min_str, max_str
 
         # Clear screen if requested (useful when monitoring all topics)
         if clear_screen:
@@ -247,19 +263,30 @@ class ROSTopicBandwidth(object):
             ret = self.get_bw(topic)
             if ret[0] is None:
                 return
-            bw, mean_str, min_str, max_str, n = get_format_bw(ret)
+            bytes_per_s, n, mean, min_s, max_s, backend_stats = ret
+            bw, mean_str, min_str, max_str = get_format_bw(bytes_per_s, mean, min_s, max_s)
             print(f'{bw} from {n} messages\n\tMessage size mean: {mean_str} ' +
                   f'min: {min_str} max: {max_str}')
+            if self.show_backend:
+                bw, mean_str, min_str, max_str = get_format_bw(*backend_stats)
+                print(f'\tBuffer backend: {bw} mean: {mean_str} min: {min_str} max: {max_str}')
             return
 
         # monitoring multiple topics' bw
         header = ['topic', 'bandwidth', 'window', 'mean', 'min', 'max']
+        if self.show_backend:
+            header.insert(2, 'buffer backend')
+
         stats = {h: [] for h in header}
         for topic in topics:
             bw_stat = self.get_bw(topic)
             if bw_stat[0] is None:
                 continue
-            bw, mean_str, min_str, max_str, n = get_format_bw(bw_stat)
+            bytes_per_s, n, mean, min_s, max_s, backend_stats = bw_stat
+            bw, mean_str, min_str, max_str = get_format_bw(bytes_per_s, mean, min_s, max_s)
+            if self.show_backend:
+                stats['buffer backend'].append(get_format_bw(*backend_stats)[0])
+
             stats['topic'].append(topic)
             stats['bandwidth'].append(bw)
             stats['window'].append(str(n))
@@ -292,10 +319,12 @@ def _get_ascii_table(header, cols):
     return table
 
 
-def _rostopic_bw(node, topics, qos_args, window_size=DEFAULT_WINDOW_SIZE, all_topics=False):
+def _rostopic_bw(node, topics, qos_args, window_size=DEFAULT_WINDOW_SIZE, all_topics=False,
+                 acceptable_buffer_backends=None):
     """Periodically print the received bandwidth of topics to console until shutdown."""
     # pause bw until topic is published
-    rt = ROSTopicBandwidth(node, window_size)
+    rt = ROSTopicBandwidth(
+        node, window_size, show_backend=acceptable_buffer_backends is not None)
     topics_to_be_removed = []
     for topic in topics:
         msg_class = get_msg_class(
